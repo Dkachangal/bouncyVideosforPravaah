@@ -1,142 +1,115 @@
-#!/usr/bin/env python3
-import argparse
-import io
 import json
 import os
-import sys
+from pathlib import Path
+from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
-from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 
 SCOPES = ["https://www.googleapis.com/auth/drive"]
 
 
+def _load_local_dotenv():
+    env_path = Path(".env")
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
+
+
 def get_drive_service():
-    sa_json = os.environ.get("GDRIVE_SERVICE_ACCOUNT_JSON")
-    if sa_json:
-        info = json.loads(sa_json)
-        creds = service_account.Credentials.from_service_account_info(info, scopes=SCOPES)
-        return build("drive", "v3", credentials=creds)
+    _load_local_dotenv()
 
-    creds = Credentials(
-        token=None,
-        refresh_token=os.environ["GDRIVE_REFRESH_TOKEN"],
-        token_uri="https://oauth2.googleapis.com/token",
-        client_id=os.environ["GDRIVE_CLIENT_ID"],
-        client_secret=os.environ["GDRIVE_CLIENT_SECRET"],
-        scopes=SCOPES,
-    )
-    return build("drive", "v3", credentials=creds)
+    token_json_raw = os.environ.get("GDRIVE_TOKEN_JSON", "").strip()
+    if token_json_raw:
+        creds = Credentials.from_authorized_user_info(json.loads(token_json_raw), SCOPES)
+    else:
+        client_id = os.environ.get("GDRIVE_CLIENT_ID", "").strip()
+        client_secret = os.environ.get("GDRIVE_CLIENT_SECRET", "").strip()
+        refresh_token = os.environ.get("GDRIVE_REFRESH_TOKEN", "").strip()
+
+        if not (client_id and client_secret and refresh_token):
+            raise RuntimeError(
+                "Missing OAuth credentials. Set GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET, and GDRIVE_REFRESH_TOKEN."
+            )
+
+        creds = Credentials(
+            token=None,
+            refresh_token=refresh_token,
+            token_uri="https://oauth2.googleapis.com/token",
+            client_id=client_id,
+            client_secret=client_secret,
+            scopes=SCOPES,
+        )
+
+    if not creds.valid:
+        creds.refresh(Request())
+
+    return build("drive", "v3", credentials=creds, cache_discovery=False)
 
 
-def upload_video(file_path: str, folder_id: str, remote_name: str | None = None) -> dict:
+def upload_video(file_path: str, folder_id: str, file_name: str | None = None) -> dict:
     service = get_drive_service()
-    name = remote_name or os.path.basename(file_path)
-    metadata = {"name": name, "parents": [folder_id]}
+    target_name = file_name or os.path.basename(file_path)
+
+    metadata = {
+        "name": target_name,
+        "parents": [folder_id.strip()],
+    }
     media = MediaFileUpload(file_path, mimetype="video/mp4", resumable=True)
-    return (
-        service.files()
-        .create(body=metadata, media_body=media, fields="id, name, webViewLink, size")
-        .execute()
-    )
 
-
-def check_stockpile(folder_id: str, prefix: str = "bouncy_") -> dict:
-    service = get_drive_service()
-    query = (
-        f"'{folder_id}' in parents and trashed = false "
-        f"and mimeType = 'video/mp4' and name contains '{prefix}'"
-    )
-    res = (
+    created = (
         service.files()
-        .list(
-            q=query,
-            fields="files(id, name, createdTime, size)",
-            orderBy="createdTime asc",
-            pageSize=100,
+        .create(
+            body=metadata,
+            media_body=media,
+            fields="id, name, webViewLink, createdTime",
         )
         .execute()
     )
-    files = res.get("files", [])
-    for f in files:
-        if "size" in f:
-            f["size_mb"] = round(int(f["size"]) / (1024 * 1024), 2)
-    return {"count": len(files), "files": files}
+    return created
 
 
-def download_video(file_id: str, out_path: str) -> dict:
+def check_stockpile(folder_id: str) -> dict:
     service = get_drive_service()
-    meta = service.files().get(fileId=file_id, fields="id, name, size").execute()
-    request = service.files().get_media(fileId=file_id)
-    with io.FileIO(out_path, "wb") as fh:
+    query = (
+        f"'{folder_id.strip()}' in parents "
+        "and mimeType = 'video/mp4' "
+        "and trashed = false"
+    )
+    resp = (
+        service.files()
+        .list(
+            q=query,
+            orderBy="createdTime asc",
+            pageSize=100,
+            fields="files(id, name, createdTime, webViewLink)",
+        )
+        .execute()
+    )
+    files = resp.get("files", [])
+    return {
+        "count": len(files),
+        "files": files,
+    }
+
+
+def download_video(file_id: str, dest_path: str) -> str:
+    service = get_drive_service()
+    request = service.files().get_media(fileId=file_id.strip())
+    with open(dest_path, "wb") as fh:
         downloader = MediaIoBaseDownload(fh, request)
         done = False
         while not done:
             _, done = downloader.next_chunk()
-    return {"id": meta["id"], "name": meta["name"], "saved_to": out_path}
+    return dest_path
 
 
-def make_public_temp_url(file_id: str) -> str:
-    """Grants temporary reader permission so Instagram Graph API can pull video_url."""
+def delete_file(file_id: str) -> bool:
     service = get_drive_service()
-    service.permissions().create(
-        fileId=file_id,
-        body={"type": "anyone", "role": "reader"},
-    ).execute()
-    return f"https://drive.google.com/uc?export=download&id={file_id}"
-
-
-def delete_file(file_id: str) -> None:
-    service = get_drive_service()
-    service.files().delete(fileId=file_id).execute()
-
-
-if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Google Drive connector for Bouncy Store Room")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-
-    up = sub.add_parser("upload")
-    up.add_argument("--file", required=True)
-    up.add_argument("--name", default=None)
-    up.add_argument("--folder", default=os.environ.get("BOUNCY_DRIVE_FOLDER_ID"))
-
-    chk = sub.add_parser("check")
-    chk.add_argument("--folder", default=os.environ.get("BOUNCY_DRIVE_FOLDER_ID"))
-    chk.add_argument("--prefix", default="bouncy_")
-
-    dl = sub.add_parser("download")
-    dl.add_argument("--file-id", default=None, help="Omit to download oldest bouncy_*.mp4")
-    dl.add_argument("--folder", default=os.environ.get("BOUNCY_DRIVE_FOLDER_ID"))
-    dl.add_argument("--out", required=True)
-
-    pub = sub.add_parser("public-url")
-    pub.add_argument("--file-id", required=True)
-
-    rm = sub.add_parser("delete")
-    rm.add_argument("--file-id", required=True)
-
-    args = ap.parse_args()
-    if args.cmd == "upload":
-        if not args.folder:
-            sys.exit("Missing --folder or BOUNCY_DRIVE_FOLDER_ID")
-        print(json.dumps(upload_video(args.file, args.folder, args.name), indent=2))
-    elif args.cmd == "check":
-        if not args.folder:
-            sys.exit("Missing --folder or BOUNCY_DRIVE_FOLDER_ID")
-        print(json.dumps(check_stockpile(args.folder, args.prefix), indent=2))
-    elif args.cmd == "download":
-        fid = args.file_id
-        if not fid:
-            if not args.folder:
-                sys.exit("Missing --file-id or BOUNCY_DRIVE_FOLDER_ID")
-            stock = check_stockpile(args.folder)
-            if not stock["files"]:
-                sys.exit("No bouncy_*.mp4 videos available in Drive Store Room")
-            fid = stock["files"][0]["id"]
-        print(json.dumps(download_video(fid, args.out), indent=2))
-    elif args.cmd == "public-url":
-        print(json.dumps({"file_id": args.file_id, "url": make_public_temp_url(args.file_id)}))
-    elif args.cmd == "delete":
-        delete_file(args.file_id)
-        print(json.dumps({"deleted": args.file_id}))
+    service.files().delete(fileId=file_id.strip()).execute()
+    return True
