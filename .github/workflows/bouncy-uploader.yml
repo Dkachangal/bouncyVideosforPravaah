@@ -1,0 +1,237 @@
+name: Bouncy Video Uploader
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_id:
+        description: "Video ID in bouncy_history.json (leave blank to auto-pick oldest in Drive)"
+        required: false
+        default: ""
+        type: string
+      drive_file_id:
+        description: "Google Drive file ID (optional - auto-detected if blank)"
+        required: false
+        default: ""
+        type: string
+      yt_title:
+        description: "YouTube Shorts title (include #Shorts)"
+        required: true
+        type: string
+      yt_description:
+        description: "YouTube Shorts description"
+        required: false
+        default: ""
+        type: string
+      ig_caption:
+        description: "Instagram Reels caption (no #Shorts)"
+        required: true
+        type: string
+
+jobs:
+  publish-pair2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          pip install --quiet google-api-python-client google-auth requests
+
+      - name: Download from Drive, Publish to YT & IG, Sync Views, and Update KV
+        env:
+          INPUT_VIDEO_ID: ${{ github.event.inputs.video_id }}
+          INPUT_DRIVE_FILE_ID: ${{ github.event.inputs.drive_file_id }}
+          YT_TITLE: ${{ github.event.inputs.yt_title }}
+          YT_DESCRIPTION: ${{ github.event.inputs.yt_description }}
+          IG_CAPTION: ${{ github.event.inputs.ig_caption }}
+          BOUNCY_DRIVE_FOLDER_ID: ${{ secrets.BOUNCY_DRIVE_FOLDER_ID }}
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          PAIR2_YT_CLIENT_ID: ${{ secrets.PAIR2_YT_CLIENT_ID }}
+          PAIR2_YT_CLIENT_SECRET: ${{ secrets.PAIR2_YT_CLIENT_SECRET }}
+          PAIR2_YT_REFRESH_TOKEN: ${{ secrets.PAIR2_YT_REFRESH_TOKEN }}
+          PAIR2_IG_USER_ID: ${{ secrets.PAIR2_IG_USER_ID }}
+          PAIR2_IG_ACCESS_TOKEN: ${{ secrets.PAIR2_IG_ACCESS_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          WORKER_SECRET: ${{ secrets.WORKER_SECRET }}
+        run: |
+          python - << 'EOF'
+          import datetime, json, os, time, requests
+          from google.oauth2.credentials import Credentials
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaFileUpload
+          from gdrive_connector import check_stockpile, download_video, make_public_temp_url, delete_file
+
+          folder_id = os.environ["BOUNCY_DRIVE_FOLDER_ID"]
+          drive_file_id = os.environ["INPUT_DRIVE_FILE_ID"].strip()
+          video_id = os.environ["INPUT_VIDEO_ID"].strip()
+
+          if not drive_file_id:
+              stock = check_stockpile(folder_id)
+              if not stock["files"]:
+                  raise RuntimeError("Bouncy Drive Store Room is empty - nothing to upload.")
+              drive_file_id = stock["files"][0]["id"]
+              if not video_id:
+                  video_id = stock["files"][0]["name"].rsplit(".", 1)[0]
+
+          local_mp4 = "upload_target.mp4"
+          dl_info = download_video(drive_file_id, local_mp4)
+          if not video_id:
+              video_id = dl_info["name"].rsplit(".", 1)[0]
+
+          # 1. Upload to Pair 2 YouTube Shorts
+          yt_video_id = ""
+          if os.environ.get("PAIR2_YT_REFRESH_TOKEN"):
+              yt_creds = Credentials(
+                  token=None,
+                  refresh_token=os.environ["PAIR2_YT_REFRESH_TOKEN"],
+                  token_uri="https://oauth2.googleapis.com/token",
+                  client_id=os.environ["PAIR2_YT_CLIENT_ID"],
+                  client_secret=os.environ["PAIR2_YT_CLIENT_SECRET"],
+                  scopes=["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube.readonly"],
+              )
+              yt = build("youtube", "v3", credentials=yt_creds)
+              body = {
+                  "snippet": {
+                      "title": os.environ["YT_TITLE"][:100],
+                      "description": os.environ["YT_DESCRIPTION"],
+                      "categoryId": "24",
+                  },
+                  "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False},
+              }
+              media = MediaFileUpload(local_mp4, mimetype="video/mp4", resumable=True)
+              yt_res = yt.videos().insert(part="snippet,status", body=body, media_body=media).execute()
+              yt_video_id = yt_res.get("id", "")
+              print("Published to YouTube Shorts:", yt_video_id)
+
+          # 2. Upload to Pair 2 Instagram Reels
+          ig_media_id = ""
+          if os.environ.get("PAIR2_IG_USER_ID") and os.environ.get("PAIR2_IG_ACCESS_TOKEN"):
+              ig_user = os.environ["PAIR2_IG_USER_ID"]
+              ig_token = os.environ["PAIR2_IG_ACCESS_TOKEN"]
+              public_url = make_public_temp_url(drive_file_id)
+
+              create_res = requests.post(
+                  f"https://graph.facebook.com/v21.0/{ig_user}/media",
+                  data={
+                      "media_type": "REELS",
+                      "video_url": public_url,
+                      "caption": os.environ["IG_CAPTION"],
+                      "share_to_feed": "true",
+                      "access_token": ig_token,
+                  },
+                  timeout=30,
+              ).json()
+              creation_id = create_res.get("id")
+              if not creation_id:
+                  raise RuntimeError(f"IG container creation failed: {create_res}")
+
+              for _ in range(30):
+                  time.sleep(8)
+                  st = requests.get(
+                      f"https://graph.facebook.com/v21.0/{creation_id}",
+                      params={"fields": "status_code", "access_token": ig_token},
+                      timeout=20,
+                  ).json()
+                  if st.get("status_code") == "FINISHED":
+                      break
+                  if st.get("status_code") == "ERROR":
+                      raise RuntimeError(f"IG processing error: {st}")
+
+              pub_res = requests.post(
+                  f"https://graph.facebook.com/v21.0/{ig_user}/media_publish",
+                  data={"creation_id": creation_id, "access_token": ig_token},
+                  timeout=30,
+              ).json()
+              ig_media_id = pub_res.get("id", "")
+              print("Published to Instagram Reels:", ig_media_id)
+
+          # 3. Remove posted video from Drive Store Room and check remaining stockpile
+          delete_file(drive_file_id)
+          remaining_stock = check_stockpile(folder_id)
+
+          # 4. Update bouncy_history.json in Cloudflare KV
+          cf_base = (
+              f"https://api.cloudflare.com/client/v4/accounts/{os.environ['CF_ACCOUNT_ID']}"
+              f"/storage/kv/namespaces/{os.environ['CF_KV_NAMESPACE_ID']}/values/bouncy_history.json"
+          )
+          headers = {"Authorization": f"Bearer {os.environ['CF_API_TOKEN']}"}
+          r = requests.get(cf_base, headers=headers)
+          history = r.json() if r.status_code == 200 and r.text.strip() else []
+
+          now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          matched = False
+          for item in history:
+              if item.get("id") == video_id or item.get("drive_file_id") == drive_file_id:
+                  item["status"] = "published"
+                  item["yt_video_id"] = yt_video_id
+                  item["ig_media_id"] = ig_media_id
+                  item["published_at_utc"] = now_utc
+                  matched = True
+                  break
+          if not matched:
+              history.append({
+                  "id": video_id,
+                  "signature": "manual_or_untracked",
+                  "cli_command": "",
+                  "drive_file_id": drive_file_id,
+                  "status": "published",
+                  "yt_video_id": yt_video_id,
+                  "ig_media_id": ig_media_id,
+                  "yt_views": 0,
+                  "ig_views": 0,
+                  "published_at_utc": now_utc,
+              })
+
+          requests.put(
+              cf_base,
+              headers={**headers, "Content-Type": "text/plain"},
+              data=json.dumps(history, ensure_ascii=True, indent=2),
+          ).raise_for_status()
+
+          # 5. Notify Worker callback
+          worker_url = os.environ.get("WORKER_URL", "").rstrip("/")
+          if worker_url:
+              cb_headers = {"Content-Type": "application/json"}
+              if os.environ.get("WORKER_SECRET"):
+                  cb_headers["Authorization"] = f"Bearer {os.environ['WORKER_SECRET']}"
+              requests.post(
+                  f"{worker_url}/callback",
+                  headers=cb_headers,
+                  json={
+                      "source": "bouncy-uploader",
+                      "pair": "pair2",
+                      "status": "success",
+                      "video_id": video_id,
+                      "yt_video_id": yt_video_id,
+                      "ig_media_id": ig_media_id,
+                      "stockpile_count": remaining_stock["count"],
+                  },
+                  timeout=20,
+              )
+          EOF
+
+      - name: Sync view counts across published Bouncy videos
+        if: always()
+        env:
+          PAIR2_YT_CLIENT_ID: ${{ secrets.PAIR2_YT_CLIENT_ID }}
+          PAIR2_YT_CLIENT_SECRET: ${{ secrets.PAIR2_YT_CLIENT_SECRET }}
+          PAIR2_YT_REFRESH_TOKEN: ${{ secrets.PAIR2_YT_REFRESH_TOKEN }}
+          PAIR2_IG_ACCESS_TOKEN: ${{ secrets.PAIR2_IG_ACCESS_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+        run: python sync_bouncy_insights.py

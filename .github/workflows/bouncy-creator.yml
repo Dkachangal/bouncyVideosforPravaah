@@ -1,0 +1,145 @@
+name: Bouncy Video Creator
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_id:
+        description: "Unique ID (e.g. bouncy_20261214_001)"
+        required: true
+        type: string
+      cli_args:
+        description: "CLI arguments for bouncyScript.py"
+        required: true
+        type: string
+      signature:
+        description: "Deduplication signature (theme|shape|lattice|scale|note|sounds|sound_mode|color_by)"
+        required: true
+        type: string
+      title:
+        description: "Hook title metadata"
+        required: false
+        default: ""
+        type: string
+      caption:
+        description: "Pre-drafted caption metadata"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  render-and-store:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg and Python dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install --quiet numpy opencv-python-headless pillow google-api-python-client google-auth requests
+
+      - name: Render Bouncy video (bouncyScript.py)
+        env:
+          VIDEO_ID: ${{ github.event.inputs.video_id }}
+          CLI_ARGS: ${{ github.event.inputs.cli_args }}
+        run: |
+          python - << 'EOF'
+          import os, shlex, subprocess, sys
+          video_id = os.environ["VIDEO_ID"]
+          cli_args = shlex.split(os.environ["CLI_ARGS"])
+          out_file = f"{video_id}.mp4"
+          cmd = [sys.executable, "bouncyScript.py", *cli_args, "--workers", "0", "--out", out_file]
+          print("Executing:", " ".join(shlex.quote(c) for c in cmd))
+          subprocess.run(cmd, check=True)
+          EOF
+
+      - name: Upload to Google Drive and update KV history
+        env:
+          VIDEO_ID: ${{ github.event.inputs.video_id }}
+          CLI_ARGS: ${{ github.event.inputs.cli_args }}
+          SIGNATURE: ${{ github.event.inputs.signature }}
+          TITLE: ${{ github.event.inputs.title }}
+          CAPTION: ${{ github.event.inputs.caption }}
+          BOUNCY_DRIVE_FOLDER_ID: ${{ secrets.BOUNCY_DRIVE_FOLDER_ID }}
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          WORKER_SECRET: ${{ secrets.WORKER_SECRET }}
+        run: |
+          python - << 'EOF'
+          import datetime, json, os, requests
+          from gdrive_connector import upload_video, check_stockpile
+
+          video_id = os.environ["VIDEO_ID"]
+          out_file = f"{video_id}.mp4"
+          folder_id = os.environ["BOUNCY_DRIVE_FOLDER_ID"]
+
+          uploaded = upload_video(out_file, folder_id, out_file)
+          stock = check_stockpile(folder_id)
+
+          # Read existing bouncy_history.json from Cloudflare KV
+          cf_base = (
+              f"https://api.cloudflare.com/client/v4/accounts/{os.environ['CF_ACCOUNT_ID']}"
+              f"/storage/kv/namespaces/{os.environ['CF_KV_NAMESPACE_ID']}/values/bouncy_history.json"
+          )
+          headers = {"Authorization": f"Bearer {os.environ['CF_API_TOKEN']}"}
+          r = requests.get(cf_base, headers=headers)
+          history = r.json() if r.status_code == 200 and r.text.strip() else []
+
+          entry = {
+              "id": video_id,
+              "signature": os.environ["SIGNATURE"],
+              "cli_command": f"python bouncyScript.py {os.environ['CLI_ARGS']}",
+              "title": os.environ["TITLE"],
+              "caption": os.environ["CAPTION"],
+              "drive_file_id": uploaded["id"],
+              "drive_file_name": uploaded["name"],
+              "status": "ready_in_drive",
+              "yt_video_id": "",
+              "ig_media_id": "",
+              "yt_views": 0,
+              "ig_views": 0,
+              "created_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }
+          history.append(entry)
+
+          requests.put(
+              cf_base,
+              headers={**headers, "Content-Type": "text/plain"},
+              data=json.dumps(history, ensure_ascii=True, indent=2),
+          ).raise_for_status()
+
+          # Notify Worker callback
+          worker_url = os.environ.get("WORKER_URL", "").rstrip("/")
+          if worker_url:
+              cb_headers = {"Content-Type": "application/json"}
+              if os.environ.get("WORKER_SECRET"):
+                  cb_headers["Authorization"] = f"Bearer {os.environ['WORKER_SECRET']}"
+              requests.post(
+                  f"{worker_url}/callback",
+                  headers=cb_headers,
+                  json={
+                      "source": "bouncy-creator",
+                      "pair": "pair2",
+                      "status": "success",
+                      "video_id": video_id,
+                      "drive_file_id": uploaded["id"],
+                      "stockpile_count": stock["count"],
+                  },
+                  timeout=20,
+              )
+          print(f"Done. Stockpile count is now {stock['count']}.")
+          EOF
