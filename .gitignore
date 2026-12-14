@@ -29,3 +29,7 @@ venv/
 .DS_Store
 Thumbs.db
 "@ | Set-Content -Path .gitignore -Encoding utf8
+tokenGenDrive.py
+tokenGenYT.py
+token*.json
+client_secret*.json

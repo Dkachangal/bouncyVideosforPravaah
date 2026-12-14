@@ -2379,16 +2379,22 @@ def main():
         return
     workers = a.workers or os.cpu_count() or 1
     log(f"[4/4] rendering {len(pos)} frames @ {W}x{H_} {a.fps}fps -> {out}")
+    gop = max(int(round(a.fps * 2)), 1)
     ff = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H_}",
           "-r", str(a.fps), "-i", "-"]
     if have_audio:
         ff += ["-i", wav]
     ff += ["-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
            "-c:v", "libx264", "-preset", "medium", "-crf", str(a.crf),
+           "-profile:v", "high", "-level:v", "4.2",
+           "-pix_fmt", "yuv420p",
+           "-fps_mode", "cfr", "-r", str(a.fps),
+           "-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "0",
+           "-maxrate", "8M", "-bufsize", "16M",
            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
            "-movflags", "+faststart"]
     if have_audio:
-        ff += ["-c:a", "aac", "-b:a", "192k", "-shortest"]
+        ff += ["-c:a", "aac", "-ar", str(SR), "-ac", "2", "-b:a", "192k", "-shortest"]
     ff += [out]
     pr = subprocess.Popen(ff, stdin=subprocess.PIPE)
     try:
