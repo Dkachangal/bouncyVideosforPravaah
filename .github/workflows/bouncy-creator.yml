@@ -82,7 +82,7 @@ jobs:
           PRAVAAH_CALLBACK_SECRET: ${{ secrets.PRAVAAH_CALLBACK_SECRET }}
         run: |
           python - << 'EOF'
-          import datetime, json, os, requests
+          import datetime, json, os, pathlib, requests
           from gdrive_connector import upload_video, check_stockpile
 
           video_id = os.environ["VIDEO_ID"]
@@ -98,7 +98,7 @@ jobs:
               f"/storage/kv/namespaces/{os.environ['CF_KV_NAMESPACE_ID']}/values/bouncy_history.json"
           )
           headers = {"Authorization": f"Bearer {os.environ['CF_API_TOKEN']}"}
-          r = requests.get(cf_base, headers=headers)
+          r = requests.get(cf_base, headers=headers, timeout=30)
           history = r.json() if r.status_code == 200 and r.text.strip() else []
 
           entry = {
@@ -130,9 +130,13 @@ jobs:
               cf_base,
               headers={**headers, "Content-Type": "text/plain"},
               data=json.dumps(history, ensure_ascii=True, indent=2),
+              timeout=30,
           ).raise_for_status()
 
-          # Notify Worker callback
+          # Mark upload + KV update complete so failure() never sends a false failure alert
+          pathlib.Path("/tmp/upload_complete").write_text("1", encoding="utf-8")
+
+          # Notify Worker callback (non-fatal if Worker takes >90s to finish Gemini cycle)
           worker_url = os.environ.get("WORKER_URL", "").rstrip("/")
           secret = (os.environ.get("PRAVAAH_CALLBACK_SECRET") or os.environ.get("WORKER_SECRET") or "").strip()
           if worker_url:
@@ -140,19 +144,24 @@ jobs:
               if secret:
                   cb_headers["X-Pravaah-Secret"] = secret
                   cb_headers["Authorization"] = f"Bearer {secret}"
-              requests.post(
-                  f"{worker_url}/callback",
-                  headers=cb_headers,
-                  json={
-                      "source": "bouncy-creator",
-                      "pair": "pair2",
-                      "status": "success",
-                      "video_id": video_id,
-                      "drive_file_id": uploaded["id"],
-                      "stockpile_count": stock["count"],
-                  },
-                  timeout=20,
-              )
+              try:
+                  resp = requests.post(
+                      f"{worker_url}/callback",
+                      headers=cb_headers,
+                      json={
+                          "source": "bouncy-creator",
+                          "pair": "pair2",
+                          "status": "success",
+                          "video_id": video_id,
+                          "drive_file_id": uploaded["id"],
+                          "stockpile_count": stock["count"],
+                      },
+                      timeout=90,
+                  )
+                  print(f"Worker callback status: {resp.status_code}")
+              except requests.exceptions.ReadTimeout:
+                  print("Worker accepted callback and is still processing Gemini cycle in background.")
+
           print(f"Done. Stockpile count is now {stock['count']}.")
           EOF
 
@@ -170,6 +179,10 @@ jobs:
           python - << 'EOF'
           import json, os, requests
 
+          if os.path.exists("/tmp/upload_complete"):
+              print("Upload already succeeded; skipping failure callback.")
+              raise SystemExit(0)
+
           video_id = os.environ.get("VIDEO_ID", "")
           cf_acct = os.environ.get("CF_ACCOUNT_ID", "")
           cf_tok = os.environ.get("CF_API_TOKEN", "")
@@ -178,7 +191,7 @@ jobs:
           if cf_acct and cf_tok and cf_ns and video_id:
               cf_base = f"https://api.cloudflare.com/client/v4/accounts/{cf_acct}/storage/kv/namespaces/{cf_ns}/values/bouncy_history.json"
               headers = {"Authorization": f"Bearer {cf_tok}"}
-              r = requests.get(cf_base, headers=headers)
+              r = requests.get(cf_base, headers=headers, timeout=30)
               if r.status_code == 200 and r.text.strip():
                   history = [
                       item for item in r.json()
@@ -188,6 +201,7 @@ jobs:
                       cf_base,
                       headers={**headers, "Content-Type": "text/plain"},
                       data=json.dumps(history, ensure_ascii=True, indent=2),
+                      timeout=30,
                   )
 
           worker_url = os.environ.get("WORKER_URL", "").rstrip("/")
@@ -207,6 +221,6 @@ jobs:
                       "video_id": video_id,
                       "error": "bouncy-creator workflow failed during render or Drive upload",
                   },
-                  timeout=20,
+                  timeout=30,
               )
           EOF
