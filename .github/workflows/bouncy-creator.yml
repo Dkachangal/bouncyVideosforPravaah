@@ -53,6 +53,7 @@ jobs:
         run: |
           python - << 'EOF'
           import os, shlex, subprocess, sys
+
           video_id = os.environ["VIDEO_ID"]
           cli_args = shlex.split(os.environ["CLI_ARGS"])
           out_file = f"{video_id}.mp4"
@@ -69,15 +70,16 @@ jobs:
           TITLE: ${{ github.event.inputs.title }}
           CAPTION: ${{ github.event.inputs.caption }}
           BOUNCY_DRIVE_FOLDER_ID: ${{ secrets.BOUNCY_DRIVE_FOLDER_ID }}
-          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
           GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
           GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
           GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_TOKEN_JSON: ${{ secrets.GDRIVE_TOKEN_JSON }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
           WORKER_URL: ${{ secrets.WORKER_URL }}
           WORKER_SECRET: ${{ secrets.WORKER_SECRET }}
+          PRAVAAH_CALLBACK_SECRET: ${{ secrets.PRAVAAH_CALLBACK_SECRET }}
         run: |
           python - << 'EOF'
           import datetime, json, os, requests
@@ -114,7 +116,15 @@ jobs:
               "ig_views": 0,
               "created_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
           }
-          history.append(entry)
+
+          updated_in_place = False
+          for idx, item in enumerate(history):
+              if isinstance(item, dict) and item.get("id") == video_id:
+                  history[idx] = {**item, **entry}
+                  updated_in_place = True
+                  break
+          if not updated_in_place:
+              history.append(entry)
 
           requests.put(
               cf_base,
@@ -124,10 +134,12 @@ jobs:
 
           # Notify Worker callback
           worker_url = os.environ.get("WORKER_URL", "").rstrip("/")
+          secret = (os.environ.get("PRAVAAH_CALLBACK_SECRET") or os.environ.get("WORKER_SECRET") or "").strip()
           if worker_url:
               cb_headers = {"Content-Type": "application/json"}
-              if os.environ.get("WORKER_SECRET"):
-                  cb_headers["Authorization"] = f"Bearer {os.environ['WORKER_SECRET']}"
+              if secret:
+                  cb_headers["X-Pravaah-Secret"] = secret
+                  cb_headers["Authorization"] = f"Bearer {secret}"
               requests.post(
                   f"{worker_url}/callback",
                   headers=cb_headers,
@@ -142,4 +154,59 @@ jobs:
                   timeout=20,
               )
           print(f"Done. Stockpile count is now {stock['count']}.")
+          EOF
+
+      - name: Report failure to Worker callback
+        if: failure()
+        env:
+          VIDEO_ID: ${{ github.event.inputs.video_id }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          WORKER_SECRET: ${{ secrets.WORKER_SECRET }}
+          PRAVAAH_CALLBACK_SECRET: ${{ secrets.PRAVAAH_CALLBACK_SECRET }}
+        run: |
+          python - << 'EOF'
+          import json, os, requests
+
+          video_id = os.environ.get("VIDEO_ID", "")
+          cf_acct = os.environ.get("CF_ACCOUNT_ID", "")
+          cf_tok = os.environ.get("CF_API_TOKEN", "")
+          cf_ns = os.environ.get("CF_KV_NAMESPACE_ID", "")
+
+          if cf_acct and cf_tok and cf_ns and video_id:
+              cf_base = f"https://api.cloudflare.com/client/v4/accounts/{cf_acct}/storage/kv/namespaces/{cf_ns}/values/bouncy_history.json"
+              headers = {"Authorization": f"Bearer {cf_tok}"}
+              r = requests.get(cf_base, headers=headers)
+              if r.status_code == 200 and r.text.strip():
+                  history = [
+                      item for item in r.json()
+                      if not (isinstance(item, dict) and item.get("id") == video_id and item.get("status") == "rendering")
+                  ]
+                  requests.put(
+                      cf_base,
+                      headers={**headers, "Content-Type": "text/plain"},
+                      data=json.dumps(history, ensure_ascii=True, indent=2),
+                  )
+
+          worker_url = os.environ.get("WORKER_URL", "").rstrip("/")
+          secret = (os.environ.get("PRAVAAH_CALLBACK_SECRET") or os.environ.get("WORKER_SECRET") or "").strip()
+          if worker_url:
+              cb_headers = {"Content-Type": "application/json"}
+              if secret:
+                  cb_headers["X-Pravaah-Secret"] = secret
+                  cb_headers["Authorization"] = f"Bearer {secret}"
+              requests.post(
+                  f"{worker_url}/callback",
+                  headers=cb_headers,
+                  json={
+                      "source": "bouncy-creator",
+                      "pair": "pair2",
+                      "status": "failed",
+                      "video_id": video_id,
+                      "error": "bouncy-creator workflow failed during render or Drive upload",
+                  },
+                  timeout=20,
+              )
           EOF
