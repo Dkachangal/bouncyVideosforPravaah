@@ -45,7 +45,7 @@ jobs:
         run: |
           pip install --quiet google-api-python-client google-auth requests
 
-      - name: Download from Drive, Publish to YT & IG, Sync Views, and Update KV
+      - name: Download from Drive, Publish to YT & IG, Clean Drive, and Update KV
         env:
           INPUT_VIDEO_ID: ${{ github.event.inputs.video_id }}
           INPUT_DRIVE_FILE_ID: ${{ github.event.inputs.drive_file_id }}
@@ -69,126 +69,248 @@ jobs:
           WORKER_SECRET: ${{ secrets.WORKER_SECRET }}
         run: |
           python - << 'EOF'
-          import datetime, json, os, time, requests
+          import datetime
+          import json
+          import os
+          import sys
+          import time
+          import requests
           from google.oauth2.credentials import Credentials
           from googleapiclient.discovery import build
           from googleapiclient.http import MediaFileUpload
-          from gdrive_connector import check_stockpile, download_video, make_public_temp_url, delete_file
+          from gdrive_connector import (
+              check_stockpile,
+              delete_file,
+              download_video,
+              make_public_temp_url,
+          )
 
           folder_id = os.environ["BOUNCY_DRIVE_FOLDER_ID"]
           drive_file_id = os.environ["INPUT_DRIVE_FILE_ID"].strip()
           video_id = os.environ["INPUT_VIDEO_ID"].strip()
 
+          # 0. Load bouncy_history.json from Cloudflare KV first (anti-double-upload & partial-retry check)
+          cf_base = (
+              f"https://api.cloudflare.com/client/v4/accounts/{os.environ['CF_ACCOUNT_ID']}"
+              f"/storage/kv/namespaces/{os.environ['CF_KV_NAMESPACE_ID']}/values/bouncy_history.json"
+          )
+          cf_headers = {"Authorization": f"Bearer {os.environ['CF_API_TOKEN']}"}
+          r = requests.get(cf_base, headers=cf_headers, timeout=20)
+          history = r.json() if r.status_code == 200 and r.text.strip() else []
+
+          # Resolve target file from Drive if not explicitly passed
           if not drive_file_id:
-              stock = check_stockpile(folder_id)
-              if not stock["files"]:
-                  raise RuntimeError("Bouncy Drive Store Room is empty - nothing to upload.")
-              drive_file_id = stock["files"][0]["id"]
-              if not video_id:
-                  video_id = stock["files"][0]["name"].rsplit(".", 1)[0]
+              # Prefer any partial_published video first so retries finish before new drops
+              partial = next(
+                  (x for x in history if x.get("status") == "partial_published" and x.get("drive_file_id")),
+                  None,
+              )
+              if partial:
+                  drive_file_id = partial["drive_file_id"]
+                  video_id = video_id or partial.get("id", "")
+              else:
+                  stock = check_stockpile(folder_id)
+                  if not stock["files"]:
+                      raise RuntimeError("Bouncy Drive Store Room is empty - nothing to upload.")
+                  drive_file_id = stock["files"][0]["id"]
+                  if not video_id:
+                      video_id = stock["files"][0]["name"].rsplit(".", 1)[0]
+
+          record = next(
+              (x for x in history if x.get("id") == video_id or x.get("drive_file_id") == drive_file_id),
+              None,
+          )
+
+          # Hard block if already published on BOTH platforms
+          if (
+              record
+              and record.get("status") == "published"
+              and record.get("yt_video_id")
+              and record.get("ig_media_id")
+          ):
+              print(f"Skipping {video_id}: already published on both YT and IG.")
+              sys.exit(0)
+
+          yt_video_id = (record or {}).get("yt_video_id", "")
+          ig_media_id = (record or {}).get("ig_media_id", "")
 
           local_mp4 = "upload_target.mp4"
           dl_info = download_video(drive_file_id, local_mp4)
           if not video_id:
               video_id = dl_info["name"].rsplit(".", 1)[0]
 
-          # 1. Upload to Pair 2 YouTube Shorts
-          yt_video_id = ""
-          if os.environ.get("PAIR2_YT_REFRESH_TOKEN"):
-              yt_creds = Credentials(
-                  token=None,
-                  refresh_token=os.environ["PAIR2_YT_REFRESH_TOKEN"],
-                  token_uri="https://oauth2.googleapis.com/token",
-                  client_id=os.environ["PAIR2_YT_CLIENT_ID"],
-                  client_secret=os.environ["PAIR2_YT_CLIENT_SECRET"],
-                  scopes=["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube.readonly"],
-              )
-              yt = build("youtube", "v3", credentials=yt_creds)
-              body = {
-                  "snippet": {
-                      "title": os.environ["YT_TITLE"][:100],
-                      "description": os.environ["YT_DESCRIPTION"],
-                      "categoryId": "24",
-                  },
-                  "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False},
-              }
-              media = MediaFileUpload(local_mp4, mimetype="video/mp4", resumable=True)
-              yt_res = yt.videos().insert(part="snippet,status", body=body, media_body=media).execute()
-              yt_video_id = yt_res.get("id", "")
-              print("Published to YouTube Shorts:", yt_video_id)
+          yt_error = ""
+          ig_error = ""
 
-          # 2. Upload to Pair 2 Instagram Reels
-          ig_media_id = ""
-          if os.environ.get("PAIR2_IG_USER_ID") and os.environ.get("PAIR2_IG_ACCESS_TOKEN"):
-              ig_user = os.environ["PAIR2_IG_USER_ID"]
-              ig_token = os.environ["PAIR2_IG_ACCESS_TOKEN"]
-              public_url = make_public_temp_url(drive_file_id)
+          # 1. Upload to Pair 2 YouTube Shorts (only if not already uploaded)
+          if not yt_video_id and os.environ.get("PAIR2_YT_REFRESH_TOKEN"):
+              try:
+                  yt_creds = Credentials(
+                      token=None,
+                      refresh_token=os.environ["PAIR2_YT_REFRESH_TOKEN"],
+                      token_uri="https://oauth2.googleapis.com/token",
+                      client_id=os.environ["PAIR2_YT_CLIENT_ID"],
+                      client_secret=os.environ["PAIR2_YT_CLIENT_SECRET"],
+                      scopes=[
+                          "https://www.googleapis.com/auth/youtube.upload",
+                          "https://www.googleapis.com/auth/youtube.readonly",
+                      ],
+                  )
+                  yt = build("youtube", "v3", credentials=yt_creds)
+                  yt_title = os.environ["YT_TITLE"].strip()
+                  if "#shorts" not in yt_title.lower():
+                      yt_title = f"{yt_title[:91]} #Shorts"
+                  body = {
+                      "snippet": {
+                          "title": yt_title[:100],
+                          "description": os.environ["YT_DESCRIPTION"],
+                          "categoryId": "24",
+                      },
+                      "status": {
+                          "privacyStatus": "public",
+                          "selfDeclaredMadeForKids": False,
+                      },
+                  }
+                  media = MediaFileUpload(local_mp4, mimetype="video/mp4", chunksize=-1, resumable=True)
+                  yt_res = yt.videos().insert(part="snippet,status", body=body, media_body=media).execute()
+                  yt_video_id = yt_res.get("id", "")
+                  print("Published to Pair 2 YouTube Shorts:", yt_video_id)
+              except Exception as exc:
+                  yt_error = str(exc)
+                  print("YouTube upload error:", yt_error)
 
-              create_res = requests.post(
-                  f"https://graph.facebook.com/v21.0/{ig_user}/media",
-                  data={
-                      "media_type": "REELS",
-                      "video_url": public_url,
-                      "caption": os.environ["IG_CAPTION"],
-                      "share_to_feed": "true",
-                      "access_token": ig_token,
-                  },
-                  timeout=30,
-              ).json()
-              creation_id = create_res.get("id")
+          # 2. Upload to Pair 2 Instagram Reels (only if not already uploaded)
+          def publish_ig_reel(ig_user: str, ig_token: str, caption: str, file_path: str, fid: str) -> str:
+              graph_ver = "v21.0"
+              creation_id = None
+
+              # Attempt A: Direct binary resumable upload (avoids Google Drive redirect/virus-scan blocks)
+              try:
+                  init_res = requests.post(
+                      f"https://graph.facebook.com/{graph_ver}/{ig_user}/media",
+                      data={
+                          "media_type": "REELS",
+                          "upload_type": "resumable",
+                          "caption": caption,
+                          "share_to_feed": "true",
+                          "access_token": ig_token,
+                      },
+                      timeout=30,
+                  ).json()
+                  if init_res.get("id"):
+                      cid = init_res["id"]
+                      upload_uri = init_res.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{graph_ver}/{cid}"
+                      file_size = os.path.getsize(file_path)
+                      with open(file_path, "rb") as vf:
+                          up_res = requests.post(
+                              upload_uri,
+                              headers={
+                                  "Authorization": f"OAuth {ig_token}",
+                                  "offset": "0",
+                                  "file_size": str(file_size),
+                                  "Content-Type": "application/octet-stream",
+                              },
+                              data=vf,
+                              timeout=180,
+                          )
+                      if up_res.ok and up_res.json().get("success"):
+                          creation_id = cid
+                          print("IG resumable binary upload succeeded:", creation_id)
+                      else:
+                          print("IG rupload returned non-success, falling back to video_url:", up_res.text)
+              except Exception as e:
+                  print("IG resumable upload exception, falling back to video_url:", e)
+
+              # Attempt B: Fallback to public Google Drive video_url
               if not creation_id:
-                  raise RuntimeError(f"IG container creation failed: {create_res}")
+                  public_url = make_public_temp_url(fid)
+                  create_res = requests.post(
+                      f"https://graph.facebook.com/{graph_ver}/{ig_user}/media",
+                      data={
+                          "media_type": "REELS",
+                          "video_url": public_url,
+                          "caption": caption,
+                          "share_to_feed": "true",
+                          "access_token": ig_token,
+                      },
+                      timeout=30,
+                  ).json()
+                  creation_id = create_res.get("id")
+                  if not creation_id:
+                      raise RuntimeError(f"IG container creation failed: {create_res}")
 
-              for _ in range(30):
-                  time.sleep(8)
+              # Poll until FINISHED
+              for _ in range(36):
+                  time.sleep(5)
                   st = requests.get(
-                      f"https://graph.facebook.com/v21.0/{creation_id}",
-                      params={"fields": "status_code", "access_token": ig_token},
+                      f"https://graph.facebook.com/{graph_ver}/{creation_id}",
+                      params={"fields": "status_code,status", "access_token": ig_token},
                       timeout=20,
                   ).json()
-                  if st.get("status_code") == "FINISHED":
+                  code = st.get("status_code")
+                  if code == "FINISHED":
                       break
-                  if st.get("status_code") == "ERROR":
-                      raise RuntimeError(f"IG processing error: {st}")
+                  if code == "ERROR":
+                      raise RuntimeError(f"IG container processing failed: {st}")
+              else:
+                  raise RuntimeError(f"IG container timed out waiting for FINISHED: {creation_id}")
 
               pub_res = requests.post(
-                  f"https://graph.facebook.com/v21.0/{ig_user}/media_publish",
+                  f"https://graph.facebook.com/{graph_ver}/{ig_user}/media_publish",
                   data={"creation_id": creation_id, "access_token": ig_token},
                   timeout=30,
               ).json()
-              ig_media_id = pub_res.get("id", "")
-              print("Published to Instagram Reels:", ig_media_id)
+              if not pub_res.get("id"):
+                  raise RuntimeError(f"IG media_publish failed: {pub_res}")
+              return pub_res["id"]
 
-          # 3. Remove posted video from Drive Store Room and check remaining stockpile
-          delete_file(drive_file_id)
+          if not ig_media_id and os.environ.get("PAIR2_IG_USER_ID") and os.environ.get("PAIR2_IG_ACCESS_TOKEN"):
+              try:
+                  ig_clean_caption = os.environ["IG_CAPTION"].replace("#Shorts", "").replace("#shorts", "").strip()
+                  ig_media_id = publish_ig_reel(
+                      os.environ["PAIR2_IG_USER_ID"],
+                      os.environ["PAIR2_IG_ACCESS_TOKEN"],
+                      ig_clean_caption,
+                      local_mp4,
+                      drive_file_id,
+                  )
+                  print("Published to Pair 2 Instagram Reels:", ig_media_id)
+              except Exception as exc:
+                  ig_error = str(exc)
+                  print("Instagram upload error:", ig_error)
+
+          # 3. Delete from Drive ONLY if BOTH YouTube and Instagram succeeded
+          if yt_video_id and ig_media_id:
+              delete_file(drive_file_id)
+              final_status = "published"
+              print("Deleted posted video from Bouncy Drive Store Room:", drive_file_id)
+          elif yt_video_id or ig_media_id:
+              final_status = "partial_published"
+              print("Kept video in Drive for retry on remaining platform.")
+          else:
+              raise RuntimeError(f"Both YT and IG uploads failed. YT={yt_error} | IG={ig_error}")
+
           remaining_stock = check_stockpile(folder_id)
 
-          # 4. Update bouncy_history.json in Cloudflare KV
-          cf_base = (
-              f"https://api.cloudflare.com/client/v4/accounts/{os.environ['CF_ACCOUNT_ID']}"
-              f"/storage/kv/namespaces/{os.environ['CF_KV_NAMESPACE_ID']}/values/bouncy_history.json"
-          )
-          headers = {"Authorization": f"Bearer {os.environ['CF_API_TOKEN']}"}
-          r = requests.get(cf_base, headers=headers)
-          history = r.json() if r.status_code == 200 and r.text.strip() else []
-
+          # 4. Persist updated status to bouncy_history.json in Cloudflare KV
           now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-          matched = False
-          for item in history:
-              if item.get("id") == video_id or item.get("drive_file_id") == drive_file_id:
-                  item["status"] = "published"
-                  item["yt_video_id"] = yt_video_id
-                  item["ig_media_id"] = ig_media_id
-                  item["published_at_utc"] = now_utc
-                  matched = True
-                  break
-          if not matched:
+          if record:
+              record["status"] = final_status
+              record["yt_video_id"] = yt_video_id
+              record["ig_media_id"] = ig_media_id
+              record["published_at_utc"] = now_utc
+              record.pop("upload_started_at_utc", None)
+              if yt_error or ig_error:
+                  record["last_error"] = f"YT:{yt_error} IG:{ig_error}".strip()
+              else:
+                  record.pop("last_error", None)
+          else:
               history.append({
                   "id": video_id,
                   "signature": "manual_or_untracked",
                   "cli_command": "",
                   "drive_file_id": drive_file_id,
-                  "status": "published",
+                  "status": final_status,
                   "yt_video_id": yt_video_id,
                   "ig_media_id": ig_media_id,
                   "yt_views": 0,
@@ -198,11 +320,11 @@ jobs:
 
           requests.put(
               cf_base,
-              headers={**headers, "Content-Type": "text/plain"},
+              headers={**cf_headers, "Content-Type": "text/plain"},
               data=json.dumps(history, ensure_ascii=True, indent=2),
           ).raise_for_status()
 
-          # 5. Notify Worker callback
+          # 5. Send /callback to Worker so Pravaah immediately updates logs & next wakeup
           worker_url = os.environ.get("WORKER_URL", "").rstrip("/")
           if worker_url:
               cb_headers = {"Content-Type": "application/json"}
@@ -214,10 +336,12 @@ jobs:
                   json={
                       "source": "bouncy-uploader",
                       "pair": "pair2",
-                      "status": "success",
+                      "status": final_status,
                       "video_id": video_id,
                       "yt_video_id": yt_video_id,
                       "ig_media_id": ig_media_id,
+                      "yt_error": yt_error,
+                      "ig_error": ig_error,
                       "stockpile_count": remaining_stock["count"],
                   },
                   timeout=20,
