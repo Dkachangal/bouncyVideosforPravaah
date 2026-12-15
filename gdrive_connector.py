@@ -9,6 +9,7 @@ from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 
 SCOPES = ["https://www.googleapis.com/auth/drive"]
 FALLBACK_FOLDER_NAME = "Pravaah_Bouncy_Store"
+_ID_ALIAS: dict[str, str] = {}
 
 
 def _load_local_dotenv():
@@ -147,9 +148,8 @@ def check_stockpile(folder_id: str) -> dict:
     }
 
 
-def download_video(file_id: str, dest_path: str) -> str:
-    service = get_drive_service()
-    request = service.files().get_media(fileId=file_id.strip())
+def _stream_to_disk(service, target_id: str, dest_path: str) -> str:
+    request = service.files().get_media(fileId=target_id)
     with open(dest_path, "wb") as fh:
         downloader = MediaIoBaseDownload(fh, request)
         done = False
@@ -158,9 +158,57 @@ def download_video(file_id: str, dest_path: str) -> str:
     return dest_path
 
 
+def download_video(file_id: str, dest_path: str) -> str:
+    service = get_drive_service()
+    raw_id = (file_id or "").strip()
+    clean_id = _ID_ALIAS.get(raw_id, raw_id)
+
+    if clean_id:
+        try:
+            return _stream_to_disk(service, clean_id, dest_path)
+        except HttpError as err:
+            if err.resp.status != 404:
+                raise
+            print(f"[Drive] file_id '{clean_id}' returned 404; searching by video filename...")
+
+    env_vid = os.environ.get("INPUT_VIDEO_ID", "").strip()
+    if env_vid:
+        inferred_name = env_vid if env_vid.endswith(".mp4") else f"{env_vid}.mp4"
+    else:
+        base = os.path.basename(dest_path or "")
+        inferred_name = base if base.endswith(".mp4") else ""
+
+    if inferred_name:
+        target_folder = resolve_target_folder(service, os.environ.get("BOUNCY_DRIVE_FOLDER_ID", ""))
+        safe_name = inferred_name.replace("'", "\\'")
+        query = (
+            f"'{target_folder}' in parents "
+            f"and name = '{safe_name}' "
+            "and mimeType = 'video/mp4' "
+            "and trashed = false"
+        )
+        matches = (
+            service.files()
+            .list(q=query, orderBy="createdTime desc", pageSize=5, fields="files(id, name)")
+            .execute()
+            .get("files", [])
+        )
+        if matches:
+            resolved_id = matches[0]["id"]
+            if raw_id:
+                _ID_ALIAS[raw_id] = resolved_id
+            print(f"[Drive] Resolved '{inferred_name}' -> file_id={resolved_id}")
+            return _stream_to_disk(service, resolved_id, dest_path)
+
+    raise FileNotFoundError(
+        f"Video not found on Drive (file_id='{clean_id}', inferred_name='{inferred_name}')"
+    )
+
+
 def make_public_temp_url(file_id: str) -> str:
     service = get_drive_service()
-    clean_id = file_id.strip()
+    raw_id = file_id.strip()
+    clean_id = _ID_ALIAS.get(raw_id, raw_id)
     service.permissions().create(
         fileId=clean_id,
         body={"type": "anyone", "role": "reader"},
@@ -171,7 +219,8 @@ def make_public_temp_url(file_id: str) -> str:
 
 def revoke_public_temp_url(file_id: str) -> bool:
     service = get_drive_service()
-    clean_id = file_id.strip()
+    raw_id = file_id.strip()
+    clean_id = _ID_ALIAS.get(raw_id, raw_id)
     perms = service.permissions().list(fileId=clean_id, fields="permissions(id, type)").execute().get("permissions", [])
     for perm in perms:
         if perm.get("type") == "anyone":
@@ -181,5 +230,7 @@ def revoke_public_temp_url(file_id: str) -> bool:
 
 def delete_file(file_id: str) -> bool:
     service = get_drive_service()
-    service.files().delete(fileId=file_id.strip()).execute()
+    raw_id = file_id.strip()
+    clean_id = _ID_ALIAS.get(raw_id, raw_id)
+    service.files().delete(fileId=clean_id).execute()
     return True
