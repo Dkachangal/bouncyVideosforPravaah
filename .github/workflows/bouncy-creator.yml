@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       video_id:
-        description: "Unique ID (e.g. bouncy_20261214_001)"
+        description: "Unique ID (e.g. bouncy_20261218_001)"
         required: true
         type: string
       cli_args:
@@ -26,6 +26,10 @@ on:
         default: ""
         type: string
 
+concurrency:
+  group: bouncy-video-creator
+  cancel-in-progress: false
+
 jobs:
   render-and-store:
     runs-on: ubuntu-latest
@@ -46,23 +50,47 @@ jobs:
           sudo apt-get install -y -qq ffmpeg
           pip install --quiet numpy opencv-python-headless pillow google-api-python-client google-auth requests
 
-      - name: Render Bouncy video (bouncyScript.py)
+      - name: Render & QA-verify Bouncy video (bouncyScript.py)
         env:
           VIDEO_ID: ${{ github.event.inputs.video_id }}
           CLI_ARGS: ${{ github.event.inputs.cli_args }}
         run: |
           python - << 'EOF'
-          import os, shlex, subprocess, sys
+          import json, os, shlex, subprocess, sys
 
-          video_id = os.environ["VIDEO_ID"]
+          video_id = os.environ["VIDEO_ID"].strip()
           cli_args = shlex.split(os.environ["CLI_ARGS"])
           out_file = f"{video_id}.mp4"
           cmd = [sys.executable, "bouncyScript.py", *cli_args, "--workers", "0", "--out", out_file]
-          print("Executing:", " ".join(shlex.quote(c) for c in cmd))
+          print("Executing:", " ".join(shlex.quote(c) for c in cmd), flush=True)
           subprocess.run(cmd, check=True)
+
+          # Post-render QA probe via ffprobe before uploading to Google Drive
+          if not os.path.exists(out_file) or os.path.getsize(out_file) < 200_000:
+              raise RuntimeError(f"Rendered file '{out_file}' missing or too small (<200KB).")
+
+          probe = subprocess.run(
+              ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", out_file],
+              capture_output=True, text=True, check=True
+          )
+          info = json.loads(probe.stdout)
+          streams = info.get("streams") or []
+          v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+          a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+          dur = float((info.get("format") or {}).get("duration") or 0)
+          if not v_stream:
+              raise RuntimeError("QA failed: no video stream in rendered MP4.")
+          if not a_stream:
+              raise RuntimeError("QA failed: no audio stream in rendered MP4.")
+          w, h = int(v_stream.get("width") or 0), int(v_stream.get("height") or 0)
+          if w != 720 or h != 1280:
+              raise RuntimeError(f"QA failed: expected 720x1280, got {w}x{h}.")
+          if dur < 10.0:
+              raise RuntimeError(f"QA failed: duration too short ({dur:.1f}s).")
+          print(f"[QA PASS] {out_file}: {w}x{h}, {dur:.1f}s, size={os.path.getsize(out_file)} bytes, audio=ok", flush=True)
           EOF
 
-      - name: Upload to Google Drive and update KV history
+      - name: Upload to Google Drive and report atomically to Worker
         env:
           VIDEO_ID: ${{ github.event.inputs.video_id }}
           CLI_ARGS: ${{ github.event.inputs.cli_args }}
@@ -85,21 +113,21 @@ jobs:
           import datetime, json, os, pathlib, requests
           from gdrive_connector import upload_video, check_stockpile
 
-          video_id = os.environ["VIDEO_ID"]
+          video_id = os.environ["VIDEO_ID"].strip()
           out_file = f"{video_id}.mp4"
           folder_id = os.environ["BOUNCY_DRIVE_FOLDER_ID"]
 
           uploaded = upload_video(out_file, folder_id, out_file)
           stock = check_stockpile(folder_id)
-
-          # Read existing bouncy_history.json from Cloudflare KV
-          cf_base = (
-              f"https://api.cloudflare.com/client/v4/accounts/{os.environ['CF_ACCOUNT_ID']}"
-              f"/storage/kv/namespaces/{os.environ['CF_KV_NAMESPACE_ID']}/values/bouncy_history.json"
-          )
-          headers = {"Authorization": f"Bearer {os.environ['CF_API_TOKEN']}"}
-          r = requests.get(cf_base, headers=headers, timeout=30)
-          history = r.json() if r.status_code == 200 and r.text.strip() else []
+          live_files = [
+              {
+                  "drive_file_id": f.get("id", ""),
+                  "name": f.get("name", ""),
+                  "created_time": f.get("createdTime", ""),
+                  "web_view_link": f.get("webViewLink", ""),
+              }
+              for f in (stock.get("files") or [])
+          ]
 
           entry = {
               "id": video_id,
@@ -117,28 +145,10 @@ jobs:
               "created_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
           }
 
-          updated_in_place = False
-          for idx, item in enumerate(history):
-              if isinstance(item, dict) and item.get("id") == video_id:
-                  history[idx] = {**item, **entry}
-                  updated_in_place = True
-                  break
-          if not updated_in_place:
-              history.append(entry)
-
-          requests.put(
-              cf_base,
-              headers={**headers, "Content-Type": "text/plain"},
-              data=json.dumps(history, ensure_ascii=True, indent=2),
-              timeout=30,
-          ).raise_for_status()
-
-          # Mark upload + KV update complete so failure() never sends a false failure alert
-          pathlib.Path("/tmp/upload_complete").write_text("1", encoding="utf-8")
-
-          # Notify Worker callback (non-fatal if Worker takes >90s to finish Gemini cycle)
-          worker_url = os.environ.get("WORKER_URL", "").rstrip("/")
+          # Deliver atomically to Worker /callback (Worker is single authoritative writer for bouncy_history.json)
+          worker_url = os.environ.get("WORKER_URL", "").strip().rstrip("/")
           secret = (os.environ.get("PRAVAAH_CALLBACK_SECRET") or os.environ.get("WORKER_SECRET") or "").strip()
+          callback_ok = False
           if worker_url:
               cb_headers = {"Content-Type": "application/json"}
               if secret:
@@ -150,61 +160,67 @@ jobs:
                       headers=cb_headers,
                       json={
                           "source": "bouncy-creator",
+                          "hand": "bouncy_creator",
                           "pair": "pair2",
                           "status": "success",
                           "video_id": video_id,
                           "drive_file_id": uploaded["id"],
                           "stockpile_count": stock["count"],
+                          "drive_live_files": live_files,
+                          "video_entry": entry,
                       },
-                      timeout=90,
+                      timeout=65,
                   )
-                  print(f"Worker callback status: {resp.status_code}")
+                  print(f"Worker callback status: {resp.status_code} body={resp.text[:200]}", flush=True)
+                  callback_ok = resp.status_code < 400
               except requests.exceptions.ReadTimeout:
-                  print("Worker accepted callback and is still processing Gemini cycle in background.")
+                  print("Worker accepted callback and is processing in background.", flush=True)
+                  callback_ok = True
+              except Exception as cb_err:
+                  print(f"Worker callback error (will fallback to direct KV write): {cb_err}", flush=True)
 
-          print(f"Done. Stockpile count is now {stock['count']}.")
+          # Fallback direct KV write ONLY if Worker callback could not be reached
+          if not callback_ok and os.environ.get("CF_ACCOUNT_ID") and os.environ.get("CF_API_TOKEN") and os.environ.get("CF_KV_NAMESPACE_ID"):
+              cf_base = (
+                  f"https://api.cloudflare.com/client/v4/accounts/{os.environ['CF_ACCOUNT_ID']}"
+                  f"/storage/kv/namespaces/{os.environ['CF_KV_NAMESPACE_ID']}/values/bouncy_history.json"
+              )
+              headers = {"Authorization": f"Bearer {os.environ['CF_API_TOKEN']}"}
+              r = requests.get(cf_base, headers=headers, timeout=30)
+              history = r.json() if r.status_code == 200 and r.text.strip() else []
+              idx = next((i for i, x in enumerate(history) if isinstance(x, dict) and x.get("id") == video_id), None)
+              if idx is not None:
+                  history[idx] = {**history[idx], **entry}
+              else:
+                  history.append(entry)
+              requests.put(
+                  cf_base,
+                  headers={**headers, "Content-Type": "text/plain"},
+                  data=json.dumps(history, ensure_ascii=True, indent=2),
+                  timeout=30,
+              ).raise_for_status()
+
+          pathlib.Path("/tmp/upload_complete").write_text("1", encoding="utf-8")
+          print(f"Done. Live Pair 2 Drive stockpile is now {stock['count']}.", flush=True)
           EOF
 
       - name: Report failure to Worker callback
         if: failure()
         env:
           VIDEO_ID: ${{ github.event.inputs.video_id }}
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
           WORKER_URL: ${{ secrets.WORKER_URL }}
           WORKER_SECRET: ${{ secrets.WORKER_SECRET }}
           PRAVAAH_CALLBACK_SECRET: ${{ secrets.PRAVAAH_CALLBACK_SECRET }}
         run: |
           python - << 'EOF'
-          import json, os, requests
+          import os, requests
 
           if os.path.exists("/tmp/upload_complete"):
               print("Upload already succeeded; skipping failure callback.")
               raise SystemExit(0)
 
           video_id = os.environ.get("VIDEO_ID", "")
-          cf_acct = os.environ.get("CF_ACCOUNT_ID", "")
-          cf_tok = os.environ.get("CF_API_TOKEN", "")
-          cf_ns = os.environ.get("CF_KV_NAMESPACE_ID", "")
-
-          if cf_acct and cf_tok and cf_ns and video_id:
-              cf_base = f"https://api.cloudflare.com/client/v4/accounts/{cf_acct}/storage/kv/namespaces/{cf_ns}/values/bouncy_history.json"
-              headers = {"Authorization": f"Bearer {cf_tok}"}
-              r = requests.get(cf_base, headers=headers, timeout=30)
-              if r.status_code == 200 and r.text.strip():
-                  history = [
-                      item for item in r.json()
-                      if not (isinstance(item, dict) and item.get("id") == video_id and item.get("status") == "rendering")
-                  ]
-                  requests.put(
-                      cf_base,
-                      headers={**headers, "Content-Type": "text/plain"},
-                      data=json.dumps(history, ensure_ascii=True, indent=2),
-                      timeout=30,
-                  )
-
-          worker_url = os.environ.get("WORKER_URL", "").rstrip("/")
+          worker_url = os.environ.get("WORKER_URL", "").strip().rstrip("/")
           secret = (os.environ.get("PRAVAAH_CALLBACK_SECRET") or os.environ.get("WORKER_SECRET") or "").strip()
           if worker_url:
               cb_headers = {"Content-Type": "application/json"}
@@ -216,10 +232,11 @@ jobs:
                   headers=cb_headers,
                   json={
                       "source": "bouncy-creator",
+                      "hand": "bouncy_creator_failed",
                       "pair": "pair2",
                       "status": "failed",
                       "video_id": video_id,
-                      "error": "bouncy-creator workflow failed during render or Drive upload",
+                      "error": "bouncy-creator workflow failed during render, QA probe, or Drive upload",
                   },
                   timeout=30,
               )
