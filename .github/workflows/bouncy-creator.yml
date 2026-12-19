@@ -59,7 +59,24 @@ jobs:
           import json, os, shlex, subprocess, sys
 
           video_id = os.environ["VIDEO_ID"].strip()
-          cli_args = shlex.split(os.environ["CLI_ARGS"])
+          raw_args = shlex.split(os.environ["CLI_ARGS"])
+          # Hard-strip any accidental preview/fps/size overrides and enforce 720x1280 @ 60fps
+          cli_args = []
+          skip_next = False
+          for tok in raw_args:
+              if skip_next:
+                  skip_next = False
+                  continue
+              low = tok.lower()
+              if low in ("--preview", "--landscape"):
+                  continue
+              if low in ("--size", "--fps", "--crf"):
+                  skip_next = True
+                  continue
+              if low.startswith(("--size=", "--fps=", "--crf=")):
+                  continue
+              cli_args.append(tok)
+          cli_args += ["--size", "720x1280", "--fps", "60", "--crf", "18"]
           out_file = f"{video_id}.mp4"
           cmd = [sys.executable, "bouncyScript.py", *cli_args, "--workers", "0", "--out", out_file]
           print("Executing:", " ".join(shlex.quote(c) for c in cmd), flush=True)
@@ -68,6 +85,14 @@ jobs:
           # Post-render QA probe via ffprobe before uploading to Google Drive
           if not os.path.exists(out_file) or os.path.getsize(out_file) < 200_000:
               raise RuntimeError(f"Rendered file '{out_file}' missing or too small (<200KB).")
+
+          def parse_rate(rate_str):
+              s = str(rate_str or "0/1")
+              if "/" in s:
+                  num, den = s.split("/", 1)
+                  d = float(den or 1)
+                  return (float(num or 0) / d) if d > 0 else 0.0
+              return float(s or 0)
 
           probe = subprocess.run(
               ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", out_file],
@@ -85,9 +110,13 @@ jobs:
           w, h = int(v_stream.get("width") or 0), int(v_stream.get("height") or 0)
           if w != 720 or h != 1280:
               raise RuntimeError(f"QA failed: expected 720x1280, got {w}x{h}.")
+          avg_fps = parse_rate(v_stream.get("avg_frame_rate"))
+          r_fps = parse_rate(v_stream.get("r_frame_rate"))
+          if avg_fps < 59.5 or r_fps < 59.5:
+              raise RuntimeError(f"QA failed: mandatory 60 FPS required, got avg_fps={avg_fps:.2f}, r_fps={r_fps:.2f}.")
           if dur < 10.0:
               raise RuntimeError(f"QA failed: duration too short ({dur:.1f}s).")
-          print(f"[QA PASS] {out_file}: {w}x{h}, {dur:.1f}s, size={os.path.getsize(out_file)} bytes, audio=ok", flush=True)
+          print(f"[QA PASS] {out_file}: {w}x{h} @ {avg_fps:.2f}fps (r={r_fps:.2f}), {dur:.1f}s, size={os.path.getsize(out_file)} bytes, audio=ok", flush=True)
           EOF
 
       - name: Upload to Google Drive and report atomically to Worker
