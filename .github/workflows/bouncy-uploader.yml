@@ -170,6 +170,54 @@ jobs:
           yt_error = ""
           ig_error = ""
 
+          # Metadata-only packaging polish (STRICTLY zero video/text edits on Pair 2 MP4!)
+          def polish_pair2_metadata(raw_yt_title: str, raw_yt_desc: str, raw_ig_cap: str, rec: dict) -> tuple[str, str, str]:
+              def scrub(s: str) -> str:
+                  s = re.sub(r"send\s+this\s+to\s+someone\s+who\s+needs\s+(?:a|their)\s+brain\s+reset[!.\s]*", "", str(s or ""), flags=re.I)
+                  s = re.sub(r"needs\s+(?:a|their)\s+brain\s+reset[!.\s]*", "", s, flags=re.I)
+                  return re.sub(r"\s{2,}", " ", s).strip()
+
+              dna = (rec or {}).get("dna") if isinstance((rec or {}).get("dna"), dict) else {}
+              cli = str((rec or {}).get("cli_args") or "")
+              def _flag(name: str, default: str = "") -> str:
+                  if dna.get(name):
+                      return str(dna[name])
+                  m = re.search(rf"--{name}\s+([^\s]+)", cli)
+                  return m.group(1) if m else default
+
+              theme = _flag("theme", "harmonic").replace("-", " ")
+              shape = _flag("shape", "wave").replace("-", " ")
+              sound = _flag("sounds", "ASMR").replace("-", " ")
+
+              yt_t = scrub(raw_yt_title) or f"{theme.title()} {shape.title()} Wave ASMR"
+              if "#shorts" not in yt_t.lower():
+                  yt_t = f"{yt_t[:91].rstrip()} #Shorts"
+              yt_t = yt_t[:100]
+
+              yt_d = scrub(raw_yt_desc)
+              ig_c = re.sub(r"#shorts?\b", "", scrub(raw_ig_cap), flags=re.I).strip()
+
+              has_hook = lambda txt: bool(re.search(r"(\?|comment|rate|guess|pick|watch|second|0:|headphones|sound|1-10|1/10|best part|which)", txt, flags=re.I))
+              hook_line = f"Headphones on for that {sound} resonance — rate this {theme} {shape} wave 1-10 below!"
+
+              if not yt_d or not has_hook(yt_d):
+                  yt_d = f"{yt_d}\n\n{hook_line}\n\n#asmr #satisfying #physics #shorts".strip() if yt_d else f"{yt_t}\n\n{hook_line}\n\n#asmr #satisfying #physics #shorts"
+              if not ig_c or len(ig_c) < 28 or not has_hook(ig_c):
+                  tags = " ".join(re.findall(r"#[A-Za-z0-9_]+", ig_c)) or "#asmr #satisfying #physics #oddlysatisfying #relaxing #visualasmr"
+                  clean_body = re.sub(r"#[A-Za-z0-9_]+", "", ig_c).strip(" .|-✨")
+                  ig_c = f"{hook_line}\n\n{clean_body}\n\n.\n.\n{tags}".strip() if clean_body else f"{hook_line}\n\n.\n.\n{tags}"
+
+              ig_c = re.sub(r"#shorts?\b", "", ig_c, flags=re.I).strip()[:2150]
+              return yt_t, yt_d[:4900], ig_c
+
+          final_yt_title, final_yt_desc, final_ig_caption = polish_pair2_metadata(
+              os.environ["YT_TITLE"],
+              os.environ["YT_DESCRIPTION"],
+              os.environ["IG_CAPTION"],
+              record or {},
+          )
+          print(f"Polished metadata | YT='{final_yt_title}' | IG='{final_ig_caption[:110]}'", flush=True)
+
           # 1. Upload to Pair 2 YouTube Shorts (only if not already uploaded)
           if not yt_video_id and os.environ.get("PAIR2_YT_REFRESH_TOKEN"):
               try:
@@ -185,13 +233,10 @@ jobs:
                       ],
                   )
                   yt = build("youtube", "v3", credentials=yt_creds)
-                  yt_title = os.environ["YT_TITLE"].strip()
-                  if "#shorts" not in yt_title.lower():
-                      yt_title = f"{yt_title[:91]} #Shorts"
                   body = {
                       "snippet": {
-                          "title": yt_title[:100],
-                          "description": os.environ["YT_DESCRIPTION"],
+                          "title": final_yt_title,
+                          "description": final_yt_desc,
                           "categoryId": "24",
                       },
                       "status": {
@@ -299,11 +344,10 @@ jobs:
 
           if not ig_media_id and os.environ.get("PAIR2_IG_USER_ID") and os.environ.get("PAIR2_IG_ACCESS_TOKEN"):
               try:
-                  ig_clean_caption = re.sub(r"#shorts?\b", "", os.environ["IG_CAPTION"], flags=re.I).strip()
                   ig_media_id = publish_ig_reel(
                       os.environ["PAIR2_IG_USER_ID"],
                       os.environ["PAIR2_IG_ACCESS_TOKEN"],
-                      ig_clean_caption,
+                      final_ig_caption,
                       local_mp4,
                       drive_file_id,
                   )
